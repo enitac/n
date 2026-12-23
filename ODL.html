@@ -1835,7 +1835,8 @@ src="https://raw.githubusercontent.com/enitac/n/main/logo.png" class="logo" alt=
     <button onclick="handleSaveConfig()">Save Configuration</button>
 
     <hr style="margin: 20px 0; border: 1px solid #ccc;">
-    <h3>Manage CSV Files</h3>
+    <h3>Paste Student List</h3>
+    <p style="font-size: 0.9em; color: #7f8c8d; margin-bottom: 10px;">Select a class, then paste the student list below (one student per line: Exam Number, Name, Sex).</p>
     <label for="classDropdown">Select Class:</label>
     <select id="classDropdown">
         <option value="">--Select Class--</option>
@@ -1844,8 +1845,10 @@ src="https://raw.githubusercontent.com/enitac/n/main/logo.png" class="logo" alt=
         <option value="form3">Form 3</option>
         <option value="form4">Form 4</option>
     </select>
-    <input type="file" id="csvUpload" accept=".csv">
-    <button onclick="uploadCSV()">Upload CSV</button>
+    <label for="pasteStudentListInput">Paste Student List:</label>
+    <textarea id="pasteStudentListInput" rows="8" placeholder="Example:&#10;J001, JOHN DOE, M&#10;J002, JANE ROE, F"></textarea>
+    <button onclick="savePastedStudentList()">Save Pasted Student List</button>
+    <p id="pasteStudentListStatus" style="font-size:11px; color:#27ae60; margin-top:8px;"></p>
 
     <hr style="margin: 20px 0; border: 1px solid #ccc;">
     <h3>Manual Student Entry</h3>
@@ -1898,11 +1901,12 @@ src="https://raw.githubusercontent.com/enitac/n/main/logo.png" class="logo" alt=
     <button onclick="clearScoresForClass()" style="background: #e74c3c;">Clear Scores</button>
 
     <hr style="margin: 20px 0; border: 1px solid #ccc;">
-    <label for="deleteDropdown">Select File to Delete:</label>
+    <h3>Delete Pasted Student List</h3>
+    <label for="deleteDropdown">Select Pasted Student List to Delete:</label>
     <select id="deleteDropdown">
-        <option value="">-- Select CSV File --</option>
+        <option value="">-- Select Student List --</option>
     </select>
-    <button onclick="deleteCSV()">Delete Selected CSV</button>
+    <button onclick="deletePastedStudentList()">Delete Selected Student List</button>
     <button onclick="refreshFileList()">↻ Refresh List</button>
 
 <hr style="margin: 20px 0; border: 1px solid #ccc;">
@@ -3136,82 +3140,212 @@ async function handleSaveConfig() {
     }
 }
 
-async function uploadCSV() {
+/* --- SURGICAL FIX: PASTE STUDENT LIST (replaces CSV upload) --- */
+function parsePastedStudentList(text) {
+    const students = [];
+    const skipped = [];
+    const rawLines = String(text || '')
+        .split(/\r?\n/)
+        .map(l => l.replace(/\u00a0/g, ' ').trim())
+        .filter(l => l.length > 0);
+
+    if (!rawLines.length) return { students, skipped };
+
+    const splitLine = (line) => {
+        let sep = null;
+        if (line.includes('\t')) sep = /\t+/;
+        else if (line.includes('|')) sep = /\s*\|\s*/;
+        else if (line.includes(';')) sep = /\s*;\s*/;
+        else if (line.includes(',')) sep = /\s*,\s*/;
+        return sep ? line.split(sep).map(c => c.trim()).filter(c => c !== '')
+                   : line.split(/\s+/).filter(c => c !== '');
+    };
+
+    // Optional header row (Exam Number, Name, Sex, Date of Birth, SN ...)
+    let header = null;
+    const firstCells = splitLine(rawLines[0]).map(c => c.toLowerCase());
+    const firstLineHasDigit = /\d/.test(rawLines[0]);
+    if (firstCells.length > 1 && (firstCells.some(c => /exam/.test(c)) || (!firstLineHasDigit && firstCells.some(c => /name/.test(c))))) {
+        const h = { exam: -1, name: -1, sex: -1, dob: -1, sn: -1 };
+        firstCells.forEach((c, i) => {
+            if (h.exam === -1 && /exam/.test(c)) h.exam = i;
+            else if (h.name === -1 && /name/.test(c)) h.name = i;
+            else if (h.sex === -1 && /sex|gender/.test(c)) h.sex = i;
+            else if (h.dob === -1 && /date|dob|birth/.test(c)) h.dob = i;
+            else if (h.sn === -1 && /^(sn|sne|special)/.test(c)) h.sn = i;
+        });
+        if (h.exam !== -1 || h.name !== -1) {
+            header = h;
+            rawLines.shift();
+        }
+    }
+
+    const DOB_RE = /^\d{1,4}[-/.]\d{1,2}[-/.]\d{1,4}$/;
+    const SEX_RE = /^(m|f|male|female)$/i;
+    const INDEX_RE = /^\d{1,3}[.)]$/;
+
+    rawLines.forEach(line => {
+        const cells = splitLine(line);
+        if (!cells.length) return;
+
+        let exam = '', name = '', sex = '', dob = '', sn = '';
+
+        if (header) {
+            exam = header.exam !== -1 ? (cells[header.exam] || '') : '';
+            name = header.name !== -1 ? (cells[header.name] || '') : '';
+            sex  = header.sex  !== -1 ? (cells[header.sex]  || '') : '';
+            dob  = header.dob  !== -1 ? (cells[header.dob]  || '') : '';
+            sn   = header.sn   !== -1 ? (cells[header.sn]   || '') : '';
+        } else {
+            let tokens = cells.slice().filter(t => !/^[-\u2013\u2014_:;.]+$/.test(t));
+
+            // Leading serial numbers: "1." "2)" and stray "1"
+            if (tokens.length > 2 && INDEX_RE.test(tokens[0])) tokens.shift();
+
+            // Join split exam numbers such as "J 048"
+            if (tokens.length > 2 && /^[A-Za-z]{1,2}$/.test(tokens[0]) && /^\d{1,4}$/.test(tokens[1])) {
+                tokens.splice(0, 2, tokens[0] + tokens[1]);
+            }
+
+            const dobIdx = tokens.findIndex(t => DOB_RE.test(t));
+            if (dobIdx !== -1) dob = tokens.splice(dobIdx, 1)[0];
+
+            const sexIdx = tokens.findIndex(t => SEX_RE.test(t));
+            if (sexIdx !== -1) sex = tokens.splice(sexIdx, 1)[0];
+
+            const snIdx = tokens.findIndex(t => /^(sn|sne)$/i.test(t));
+            if (snIdx !== -1) sn = tokens.splice(snIdx, 1)[0];
+
+            // Exam number: letters followed by digits (J048 / M012), else a plain number
+            let examIdx = tokens.findIndex(t => /^[A-Za-z]{1,3}[-/]?\d{1,4}[A-Za-z]?$/.test(t));
+            if (examIdx === -1) {
+                const digitIdx = tokens.findIndex(t => /^\d{1,4}$/.test(t));
+                if (digitIdx !== -1) {
+                    examIdx = (digitIdx === 0 && tokens.length > 2 && /^\d{1,4}$/.test(tokens[1])) ? 1 : digitIdx;
+                }
+            }
+            if (examIdx !== -1) exam = tokens.splice(examIdx, 1)[0].replace(/\s+/g, '').toUpperCase();
+
+            // Remaining stray serial numbers at the front
+            while (tokens.length > 1 && /^\d{1,3}[.)]?$/.test(tokens[0])) tokens.shift();
+
+            name = tokens.join(' ').replace(/\s+/g, ' ').trim();
+        }
+
+        sex = (sex || '').trim().toUpperCase();
+        if (sex === 'MALE') sex = 'M';
+        if (sex === 'FEMALE') sex = 'F';
+        exam = (exam || '').replace(/\s+/g, '').toUpperCase();
+        name = (name || '').replace(/\s+/g, ' ').trim().replace(/^[-\u2013\u2014:.,\s]+|[-\u2013\u2014:.,\s]+$/g, '');
+
+        if (!exam || !name) { skipped.push(line); return; }
+        students.push({ name, exam, sex, dob: (dob || '').trim(), sn: (sn || '').trim() });
+    });
+
+    // Drop duplicate exam numbers (keep first)
+    const seen = new Set();
+    const unique = [];
+    students.forEach(s => {
+        if (seen.has(s.exam)) { skipped.push(s.exam + ' (duplicate)'); return; }
+        seen.add(s.exam);
+        unique.push(s);
+    });
+
+    return { students: unique, skipped };
+}
+
+async function savePastedStudentList() {
     const token = getDecryptedToken();
     const form = document.getElementById('classDropdown').value;
-    const fileInput = document.getElementById('csvUpload');
+    const pasteBox = document.getElementById('pasteStudentListInput');
+    const statusEl = document.getElementById('pasteStudentListStatus');
 
-    if (!token) {
-        alert('Please enter Authorization Code.');
-        return;
-    }
-    if (!form) {
-        alert('Please select a Class.');
-        return;
-    }
-    if (!fileInput.files.length) {
-        alert('Please select a CSV file.');
+    if (!token) { alert('Please enter Authorization Code.'); return; }
+    if (!form) { alert('Please select a Class.'); return; }
+    if (!pasteBox.value.trim()) { alert('Please paste the student list.'); return; }
+
+    const parsed = parsePastedStudentList(pasteBox.value);
+    if (!parsed.students.length) {
+        alert('No students could be read from the pasted list.\nUse one student per line, e.g.\nJ001, JOHN DOE, M');
         return;
     }
 
-    const file = fileInput.files[0];
-    const fileName = `${form}.csv`;
-    const commitMessage = `Upload merged data for ${form} (${file.name})`;
+    const formLabel = form.replace('form', 'Form ');
+
+    let existing = [];
+    try { existing = (await fetchClassData(form)) || []; } catch (e) { existing = []; }
+
+    if (existing.length > 0) {
+        const proceed = confirm(`${formLabel} already has ${existing.length} student(s).\nSaving this pasted list will replace the student list (scores of students with a matching Exam Number will be kept).\n\nContinue?`);
+        if (!proceed) return;
+    }
+
+    // Carry over existing scores/details for matching Exam Numbers
+    const existingByExam = {};
+    existing.forEach(s => {
+        const key = String(s["Exam Number"] || '').trim().toUpperCase();
+        if (key) existingByExam[key] = s;
+    });
+
+    const newStudents = parsed.students.map(p => {
+        const student = {};
+        ALL_HEADERS.forEach(h => { student[h] = '-'; });
+        student["STUDENT'S NAME"] = p.name;
+        student["Exam Number"] = p.exam;
+        student["Sex"] = p.sex || '-';
+
+        const old = existingByExam[p.exam];
+        if (old) {
+            ALL_SUBJECTS.forEach(subject => {
+                const v = old[subject];
+                if (v !== undefined && v !== null && v !== '') student[subject] = v;
+            });
+        }
+        student["Date of Birth"] = p.dob || (old && old["Date of Birth"]) || '-';
+        student["SN"] = p.sn || (old && old["SN"]) || '-';
+        return student;
+    });
 
     showLoading();
-    updateLoadingPercent(10);
+    updateLoadingPercent(20);
 
     try {
-        const fileContent = await new Promise((resolve, reject) => {
-            const reader = new FileReader();
-            reader.onload = () => resolve(reader.result);
-            reader.onerror = reject;
-            reader.readAsDataURL(file);
-        });
+        const fileName = `${form}.csv`;
+        const currentSha = await getCSVFileSha(form, token);
+        updateLoadingPercent(50);
 
-        const base64Content = fileContent.split(',')[1];
+        const csvString = Papa.unparse(newStudents, { header: true, columns: ALL_HEADERS });
+        const base64Content = btoa(unescape(encodeURIComponent(csvString)));
+        const commitMessage = `Paste student list for ${form} (${newStudents.length} students)`;
 
-        updateLoadingPercent(40);
-
-        let sha = await getCSVFileSha(form, token);
-
-        updateLoadingPercent(70);
-
-        const result = await commitFile(
-            fileName,
-            commitMessage,
-            base64Content,
-            sha,
-            token,
-            'PUT'
-        );
+        const result = await commitFile(fileName, commitMessage, base64Content, currentSha, token, 'PUT');
 
         hideLoading();
         if (result) {
-            alert(`File ${fileName} uploaded/updated successfully!`);
-            // Parse and cache uploaded data in memory for instant access
-            try {
-                const csvText = decodeURIComponent(escape(atob(base64Content)));
-                currentClassData[form] = normalizeCSVData(csvText).filter(s => s && s["Exam Number"]);
-            } catch(e) {
-                currentClassData[form] = null;
-            }
+            currentClassData[form] = newStudents;
             currentDataSha[form] = result.content.sha;
-            refreshFileList();
-            fileInput.value = '';
-        }
 
+            const kept = newStudents.filter(s => existingByExam[s["Exam Number"]]).length;
+            let msg = `${newStudents.length} student(s) saved for ${formLabel}.`;
+            if (kept) msg += ` Existing scores kept for ${kept} student(s).`;
+            if (parsed.skipped.length) msg += ` ${parsed.skipped.length} line(s) skipped (missing name/exam number or duplicate).`;
+
+            if (statusEl) statusEl.textContent = msg;
+            pasteBox.value = '';
+            refreshFileList();
+            alert(msg);
+        }
     } catch (error) {
         hideLoading();
-        console.error('CSV Upload failed:', error);
-        alert(`CSV Upload Failed: ${safeMsg(error)}`);
+        console.error('Paste student list failed:', error);
+        alert(`Paste Student List Failed: ${safeMsg(error)}`);
     }
 }
 
 async function refreshFileList() {
     const token = getDecryptedToken();
      const deleteDropdown = document.getElementById('deleteDropdown');
-    deleteDropdown.innerHTML = '<option value="">-- Select CSV File --</option>';
+    deleteDropdown.innerHTML = '<option value="">-- Select Student List --</option>';
     currentDataSha = {};
 
     if (!token) {
@@ -3236,7 +3370,7 @@ async function refreshFileList() {
         updateLoadingPercent(40);
 
         files.filter(f => f.type === 'file' && f.name.endsWith('.csv')).forEach(file => {
-            deleteDropdown.innerHTML += `<option value="${file.name}|${file.sha}">${file.name}</option>`;
+            deleteDropdown.innerHTML += `<option value="${file.name}|${file.sha}">${file.name.replace('.csv', '').replace('form', 'Form ')} (${file.name})</option>`;
             currentDataSha[file.name.replace('.csv', '')] = file.sha;
         });
 
@@ -3248,7 +3382,7 @@ async function refreshFileList() {
     }
 }
 
-async function deleteCSV() {
+async function deletePastedStudentList() {
     const token = getDecryptedToken();
     const deleteDropdown = document.getElementById('deleteDropdown');
     const selectedValue = deleteDropdown.value;
@@ -3258,21 +3392,22 @@ async function deleteCSV() {
         return;
     }
     if (!selectedValue) {
-        alert('Please select a file to delete.');
+        alert('Please select a student list to delete.');
         return;
     }
 
     const [fileName, sha] = selectedValue.split('|');
     const formKey = fileName.replace('.csv', '');
+    const formLabel = formKey.replace('form', 'Form ');
 
-    if (!confirm(`Are you sure you want to delete ${fileName}? This action cannot be undone.`)) {
+    if (!confirm(`Are you sure you want to delete the pasted student list for ${formLabel} (${fileName})? This action cannot be undone.`)) {
         return;
     }
 
     showLoading();
     updateLoadingPercent(10);
 
-    const commitMessage = `Delete data file ${fileName}`;
+    const commitMessage = `Delete pasted student list ${fileName}`;
 
     const result = await commitFile(
         fileName,
@@ -3285,7 +3420,7 @@ async function deleteCSV() {
 
     hideLoading();
     if (result) {
-        alert(`File ${fileName} deleted successfully!`);
+        alert(`Student list ${fileName} deleted successfully!`);
         currentClassData[formKey] = null;
         delete currentDataSha[formKey];
         refreshFileList();
